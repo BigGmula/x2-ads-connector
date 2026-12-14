@@ -241,6 +241,17 @@ async function publishReelWork(p: ReelPost) {
 // Rows in the schedule sheet are posted with the same code as the publish tools; see scheduler.ts
 const findProduct = async (id?: string) => (id ? (await slideSets()).find((p) => p.id.toUpperCase() === id.toUpperCase()) : undefined);
 const defaultPage = () => process.env.META_PAGE_ID || "1378673685337029";
+// A schedule row's "page" column: a Facebook Page ID, or part of the Page's name ("Best Deals"); empty = the default Page
+async function rowPage(r: { page?: string }): Promise<string> {
+  const want = (r.page || "").trim();
+  if (!want) return defaultPage();
+  if (/^\d{6,}$/.test(want)) return want;
+  const pages: any[] = (await meta.listPages()).data || [];
+  const hits = pages.filter((p) => String(p.name || "").toLowerCase().includes(want.toLowerCase()));
+  if (hits.length === 1) return hits[0].id;
+  if (!hits.length) throw new Error(`No Page named "${want}" is connected. Connected: ${pages.map((p) => p.name).join(", ") || "none"}.`);
+  throw new Error(`"${want}" matches more than one Page (${hits.map((p) => p.name).join(", ")}); use the Page ID.`);
+}
 const schedulerDeps: SchedulerDeps = {
   async validate(r) {
     const problems: string[] = [];
@@ -249,6 +260,10 @@ const schedulerDeps: SchedulerDeps = {
     if (product?.hold) problems.push(`${product.id} is on HOLD (${product.status})`);
     if (r.type === "reel" && !r.video && !r.media.length && !product) problems.push(`no slide set for ${r.product_id}; add slide links in media or a video link`);
     if (r.voiceover && !product) problems.push("a voiceover needs a product_id with a slide set (see list_reel_products)");
+    try {
+      const page = await meta.pageInfo(await rowPage(r));
+      if (r.platforms.includes("instagram") && !page.instagram_business_account?.id) problems.push(`no Instagram professional account is linked to ${page.name}`);
+    } catch (e) { problems.push((e as Error).message); }
     return problems;
   },
   async build(r) {
@@ -276,16 +291,16 @@ const schedulerDeps: SchedulerDeps = {
   },
   async publishReel(r, v) {
     const product = await findProduct(r.product_id);
-    return publishReelWork({ ...v, caption: r.caption, instagram_caption: r.instagram_caption, comment: r.first_comment || product?.url, platforms: r.platforms, pageId: defaultPage() });
+    return publishReelWork({ ...v, caption: r.caption, instagram_caption: r.instagram_caption, comment: r.first_comment || product?.url, platforms: r.platforms, pageId: await rowPage(r) });
   },
   async publishPost(r) {
     const product = await findProduct(r.product_id);
-    return publishPhotoWork(defaultPage(), { image_url: await rehostDrive(r.media[0]), caption: r.caption, instagram_caption: r.instagram_caption, platforms: r.platforms, first_comment: r.first_comment || product?.url });
+    return publishPhotoWork(await rowPage(r), { image_url: await rehostDrive(r.media[0]), caption: r.caption, instagram_caption: r.instagram_caption, platforms: r.platforms, first_comment: r.first_comment || product?.url });
   },
   // After a restart the state file may be gone; an Instagram post with the same caption in the last 6 hours means it already went out
   async alreadyPosted(r) {
     if (!r.platforms.includes("instagram")) return false;
-    const ig = (await meta.pageInfo(defaultPage())).instagram_business_account?.id;
+    const ig = (await meta.pageInfo(await rowPage(r))).instagram_business_account?.id;
     if (!ig) return false;
     const caption = (r.instagram_caption || r.caption).trim();
     return ((await meta.igRecentMedia(ig)).data || []).some((m: any) => (m.caption || "").trim() === caption && Date.now() - new Date(m.timestamp).getTime() < 6 * 3_600_000);
@@ -533,7 +548,7 @@ function buildServer() {
     description:
       "Publish a finished reel (video_url from build_reel) to Instagram Reels and/or Facebook Page Reels, then post the product link as the first comment. " +
       "Posting is public: show the user the caption, platforms and video first, and only call with confirm: true after they approve. dry_run: true uploads and checks everything on Meta's side but posts nothing. " +
-      "Copy rules (47 Swag Co): lead with the town, then the offer; Instagram caption ends with 'Link in bio' (links aren't clickable there); Facebook can carry the full shop link; no delivery-date promises. " +
+      "Copy rules for 47 Swag Co posts (other Pages follow the caption you are given): lead with the town, then the offer; Instagram caption ends with 'Link in bio' (links aren't clickable there); Facebook can carry the full shop link; no delivery-date promises. " +
       "The first comment is the bare product URL only (from product_id). Products on HOLD are refused. No daily cap unless MAX_DAILY_POSTS is set. " +
       "Runs in the background: returns a job_id; call publish_reel again with the same settings (or get_reel with the job_id) until status is 'done'. The voiceover is AI-generated: turn on the AI-content label in the app if required.",
     inputSchema: {
@@ -544,7 +559,7 @@ function buildServer() {
       product_id: z.string().optional().describe("P01...; used for the first comment (product URL) and the HOLD check"),
       first_comment: z.string().max(2200).optional().describe("Override the first comment; default is the product URL"),
       platforms: z.array(z.enum(["instagram", "facebook"])).default(["instagram", "facebook"]),
-      page_id: z.string().optional().describe("Facebook Page ID; default the 47 Swag Co Page"),
+      page_id: z.string().optional().describe("Facebook Page ID (see meta_list_pages), e.g. the Best Deals on Long Island Page; default the 47 Swag Co Page"),
       dry_run: z.boolean().default(false),
       confirm: z.boolean().optional(),
     },

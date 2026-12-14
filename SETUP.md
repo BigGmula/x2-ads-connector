@@ -100,6 +100,7 @@ The connector posts on its own from a Google Sheet, one row per reel or photo po
 | type | `reel` or `post` |
 | product_id | `P25` etc. (from the slide sets): gives the slides, the first-comment link and the HOLD check |
 | platforms | `instagram, facebook` (default both), or just one |
+| page | Optional. Which Facebook Page (and its Instagram) to post to: the Page ID or part of its name, e.g. `Best Deals`. Empty = the default Page (47 Swag Co) |
 | caption, instagram_caption | Facebook caption; Instagram uses `instagram_caption` if filled, else `caption` |
 | first_comment | Override the first comment (default: the product link) |
 | media | Reel: slide image links (Drive, in order) to build from. Post: the image link |

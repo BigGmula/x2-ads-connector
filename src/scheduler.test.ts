@@ -26,6 +26,17 @@ test("rows: defaults and problems", () => {
   assert.equal(rows[1].problems.length, 0);
 });
 
+test("rows: optional page column keeps old keys and changes the key when set", () => {
+  const head = "Date,Time,Type,Product ID,Platforms,Caption,Media,Video,Status";
+  const old = parseRows(`${head}\n2026-12-14,7:30 PM,reel,,,Hi,,https://x.test/v.mp4,approved\n`)[0];
+  const blank = parseRows(`${head},Page\n2026-12-14,7:30 PM,reel,,,Hi,,https://x.test/v.mp4,approved,\n`)[0];
+  const bdli = parseRows(`${head},Page\n2026-12-14,7:30 PM,reel,,,Hi,,https://x.test/v.mp4,approved,Best Deals\n`)[0];
+  assert.equal(old.page, undefined);
+  assert.equal(blank.key, old.key);
+  assert.equal(bdli.page, "Best Deals");
+  assert.notEqual(bdli.key, old.key);
+});
+
 test("tick: builds ahead, posts when due, once, and skips unapproved or late rows", async () => {
   process.env.SCHEDULE_SHEET_URL = "https://docs.google.com/spreadsheets/d/test/edit";
   process.env.SCHEDULE_STATE_FILE = `${process.env.TMP || "/tmp"}/schedtest/state-${Date.now()}.json`;

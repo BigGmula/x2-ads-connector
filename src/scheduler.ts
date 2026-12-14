@@ -8,7 +8,7 @@ import path from "node:path";
 export type Platform = "instagram" | "facebook";
 export type Row = {
   row: number; key: string; when?: Date; date: string; time: string; type: string; product_id?: string;
-  platforms: Platform[]; caption: string; instagram_caption?: string; first_comment?: string;
+  platforms: Platform[]; page?: string; caption: string; instagram_caption?: string; first_comment?: string;
   media: string[]; video?: string; cover?: string; voiceover?: string; music?: string; status: string; problems: string[];
 };
 // decision: Approve/Skip from the dashboard, which wins over the sheet's status column
@@ -103,12 +103,15 @@ export function parseRows(csv: string): Row[] {
     if (type === "reel" && !video && !media.length && !get("product_id")) problems.push("a reel needs a video link, slide links in media, or a product_id with a slide set");
     const r: Omit<Row, "key"> = {
       row: i + 2, when, date, time, type, product_id: get("product_id").toUpperCase() || undefined,
-      platforms: platforms as Platform[], caption, instagram_caption: get("instagram_caption") || undefined,
+      platforms: platforms as Platform[], page: get("page") || undefined, caption, instagram_caption: get("instagram_caption") || undefined,
       first_comment: get("first_comment") || undefined, media, video, cover: get("cover") || undefined, voiceover: get("voiceover") || undefined,
       music: get("music") || undefined, status: get("status").toLowerCase(), problems,
     };
     // Same row content -> same key, so a row is posted once even if rows above it move
-    const key = createHash("sha1").update(JSON.stringify([date, time, type, r.product_id, r.platforms, caption, r.instagram_caption, media, video])).digest("hex").slice(0, 16);
+    // The page is added to the key only when set, so rows from before the page column keep their keys
+    const parts: unknown[] = [date, time, type, r.product_id, r.platforms, caption, r.instagram_caption, media, video];
+    if (r.page) parts.push(r.page);
+    const key = createHash("sha1").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
     return [{ ...r, key }];
   });
 }
