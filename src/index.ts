@@ -13,7 +13,7 @@ import { buildReel, listTracks, pickTracks, driveDownloadUrl } from "./reel.js";
 import { hostFile, mediaRoutes } from "./hosting.js";
 import { dashboardRoutes } from "./dashboard.js";
 import { fillScript } from "./scripts.js";
-import { queueComment, pendingComments, startCommentSweeper } from "./pending-comments.js";
+import { queueComments, pendingComments, startCommentSweeper, sweeperStatus, alreadyThere } from "./pending-comments.js";
 import { startScheduler, readSchedule, scheduleState, scheduleSheetUrl, isApproved, type SchedulerDeps } from "./scheduler.js";
 
 // ---------- Safety rails ----------
@@ -136,29 +136,36 @@ async function waitForJob(job: ReelJob, ms: number) {
 }
 
 // Post a photo to a Facebook Page and/or its Instagram, then the first comment on each
-type PhotoPost = { image_url: string; caption: string; platforms: string[]; instagram_caption?: string; schedule_at?: string; first_comment?: string };
-async function publishPhotoWork(page_id: string, { image_url, caption, platforms, instagram_caption, schedule_at, first_comment }: PhotoPost) {
+type PhotoPost = { image_url: string; caption: string; platforms: string[]; instagram_caption?: string; schedule_at?: string; first_comment?: string; link_comments?: string[] };
+
+const unixTime = (iso: string) => {
+  const t = Math.floor(new Date(iso).getTime() / 1000);
+  if (!Number.isFinite(t)) throw new Error("schedule_at is not a valid date.");
+  return t;
+};
+// Put the link comments on a Facebook post: the first right away when it's live, the rest spaced out by the sweeper
+async function addLinkComments(page_id: string, token: string, postId: string, messages: string[], when?: number) {
+  const list = [...new Set(messages.map((m) => m.trim()).filter(Boolean))];
+  if (!list.length) return undefined;
+  if (when) { await queueComments(postId, page_id, list, when * 1000); return `${list.length} queued: they post automatically, about 2 minutes apart, once the post goes live`; }
+  const [first, ...rest] = list;
+  let note = "first comment posted";
+  try { await meta.fbComment(postId, token, first); } catch (e) { note = `first comment failed, will retry: ${(e as Error).message}`; rest.unshift(first); }
+  if (rest.length) await queueComments(postId, page_id, rest, Date.now() + 2 * 60_000);
+  return rest.length ? `${note}; ${rest.length} more queued, about 2 minutes apart` : note;
+}
+async function publishPhotoWork(page_id: string, { image_url, caption, platforms, instagram_caption, schedule_at, first_comment, link_comments }: PhotoPost) {
   const out: Record<string, any> = {};
   const page = await meta.pageInfo(page_id);
   out.page = page.name;
   if (platforms.includes("facebook")) {
     let when: number | undefined;
-    if (schedule_at) {
-      when = Math.floor(new Date(schedule_at).getTime() / 1000);
-      if (!Number.isFinite(when)) throw new Error("schedule_at is not a valid date.");
-    }
+    if (schedule_at) when = unixTime(schedule_at);
     try {
       const r = await meta.fbPhotoPost(page_id, page.access_token, image_url, caption, when);
       const postId = r.post_id || r.id;
       out.facebook = { post_id: postId, scheduled: !!when };
-      if (first_comment && when) {
-        // Facebook refuses comments on posts that aren't live yet; the sweeper posts it once this goes live
-        await queueComment({ post_id: postId, page_id, message: first_comment, due: when * 1000 });
-        (out.facebook as any).first_comment = "queued: posts automatically when the post goes live";
-      } else if (first_comment) {
-        try { await meta.fbComment(postId, page.access_token, first_comment); (out.facebook as any).first_comment = "posted"; }
-        catch (e) { (out.facebook as any).first_comment = (e as Error).message; }
-      }
+      (out.facebook as any).link_comments = await addLinkComments(page_id, page.access_token, postId, [first_comment || "", ...(link_comments || [])], when);
     } catch (e) { out.facebook = { error: (e as Error).message }; }
   }
   if (platforms.includes("instagram")) {
@@ -417,21 +424,52 @@ function buildServer() {
       platforms: z.array(z.enum(["facebook", "instagram"])).default(["facebook", "instagram"]),
       instagram_caption: z.string().max(2200).optional().describe("Optional different caption for Instagram"),
       schedule_at: z.string().optional().describe("ISO time to schedule the Facebook post, e.g. 2026-10-28T11:30:00-04:00. The first comment still goes on: it's queued and posted automatically the minute the post goes live."),
-      first_comment: z.string().max(2200).optional().describe("Always include the product link here, e.g. 'Shop here: <product link>'. Posted as the first comment on every post, scheduled ones included. Links are clickable in Facebook comments, not Instagram."),
+      first_comment: z.string().max(2200).optional().describe("Always include the product link here, e.g. 'Shop here: <product link>'. Posted as the first comment on every post, scheduled ones included. Links are clickable in Facebook comments, not Instagram."),      link_comments: z.array(z.string().min(1).max(2200)).max(20).optional().describe("More Facebook comments after the first, one per item, each with a short gift line and ONE product link to a different set for the same team or town. Posted about 2 minutes apart; works for scheduled posts too."),
     },
   }, wrap(async ({ page_id, ...post }: any) => {
     guardWrite();
     return await publishPhotoWork(page_id, post);
   }));
 
+  s.registerTool("meta_publish_link_post", {
+    title: "Meta: publish clickable link post (Facebook)",
+    description: "Publish a Facebook Page post where the whole product card (image, title, 47swagco.com) is clickable and opens the product page, with a Shop now button. Prefer this over meta_publish_post for selling a product on Facebook. The card shows the product page's own share image. Can be scheduled 10 min to 30 days ahead. Facebook may cap how many link posts a Page can make each month; if it refuses, use meta_publish_post with the link in the caption.",
+    inputSchema: {
+      page_id: z.string().optional(),
+      link: z.string().url().describe("One product page URL"),
+      message: z.string().min(1).max(5000).describe("The copy. Don't repeat the link: the card carries it."),
+      button: z.enum(["SHOP_NOW", "ORDER_NOW", "LEARN_MORE", "NONE"]).default("SHOP_NOW"),
+      schedule_at: z.string().optional().describe("ISO time, e.g. 2026-12-18T11:30:00-05:00"),
+      link_comments: z.array(z.string().min(1).max(2200)).max(20).optional().describe("Facebook comments to add, one per item, each with a short gift line and ONE product link. Put this post's own product link first, then other sets for the same team or town. Posted about 2 minutes apart."),
+    },
+  }, wrap(async ({ page_id, link, message, button, schedule_at, link_comments }: any) => {
+    guardWrite();
+    const id = page_id || defaultPage(), when = schedule_at ? unixTime(schedule_at) : undefined;
+    const page = await meta.pageInfo(id);
+    const r = await meta.fbLinkPost(id, page.access_token, link, message, button === "NONE" ? undefined : button, when);
+    return { page: page.name, post_id: r.id, scheduled: !!when, link_comments: await addLinkComments(id, page.access_token, r.id, link_comments || [], when) };
+  }));
+
+  s.registerTool("meta_add_link_comments", {
+    title: "Meta: add several link comments to a live post",
+    description: "Add up to 20 comments as the Page to one live Facebook post, each linking a different product. Skips any link the Page already commented. The first goes up now, the rest about 2 minutes apart in the background.",
+    inputSchema: { post_id: z.string(), messages: z.array(z.string().min(1).max(2200)).min(1).max(20), page_id: z.string().optional() },
+  }, wrap(async ({ post_id, messages, page_id }: any) => {
+    guardWrite();
+    const id = page_id || defaultPage(), page = await meta.pageInfo(id);
+    const have = await meta.fbPageComments(post_id, id, page.access_token);
+    const fresh = (messages as string[]).filter((m) => !alreadyThere(m, have));
+    return { already_there: messages.length - fresh.length, result: await addLinkComments(id, page.access_token, post_id, fresh) ?? "nothing new to add" };
+  }));
+
   s.registerTool("meta_recent_posts", {
     title: "Meta: recent Facebook posts + link-comment check",
-    description: "List a Facebook Page's recent posts with whether each has the Page's own link comment (has_link_comment), plus the first comments still queued for scheduled posts. Use it to find posts missing their link.",
+    description: "List a Facebook Page's recent posts with how many link comments the Page has on each (link_comment_count), its reactions, comments and shares, plus the link comments still queued for scheduled posts. Use it to find posts missing their link.",
     inputSchema: { page_id: z.string().optional(), limit: z.number().int().min(1).max(100).default(25) },
   }, wrap(async ({ page_id, limit }: any) => {
     const id = page_id || defaultPage();
     const page = await meta.pageInfo(id);
-    return { page: page.name, posts: await meta.fbRecentPosts(id, page.access_token, limit), queued_comments: await pendingComments() };
+    return { page: page.name, posts: await meta.fbRecentPosts(id, page.access_token, limit), queued_comments: await pendingComments(), comment_sweeper: sweeperStatus };
   }));
 
   s.registerTool("meta_add_comment", {
@@ -878,4 +916,5 @@ startCommentSweeper({
   pageToken: async (id) => (await meta.pageInfo(id)).access_token,
   isPublished: (postId, token) => meta.fbPostPublished(postId, token),
   comment: (postId, token, message) => meta.fbComment(postId, token, message),
+  existing: (postId, pageId, token) => meta.fbPageComments(postId, pageId, token),
 });

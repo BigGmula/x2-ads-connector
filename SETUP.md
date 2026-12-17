@@ -126,3 +126,7 @@ Open **https://x2-ads-connector.onrender.com/app** to see the schedule, approve 
 - **Credit repair ads on Meta**: set `special_ad_categories` to `FINANCIAL_PRODUCTS_SERVICES`. Meta rejects credit-related ads without it, and it limits age/zip targeting.
 - **API versions** are set by `META_API_VERSION` and `GOOGLE_ADS_API_VERSION`. Both platforms retire old versions about once a year — if you start seeing "version deprecated" errors, bump the number in Railway variables.
 - **Never share the connector URL** — it's effectively the password to your ad accounts. If it leaks, change `CONNECTOR_SECRET` in Railway and update the URL in Claude.
+
+## Link comments on scheduled posts
+
+Comments waiting for a scheduled post are saved in `data/pending-comments.json`, which Render wipes on each deploy. With a Render Disk mounted at `/var/data`, set `PENDING_COMMENTS_FILE=/var/data/pending-comments.json` so they survive. `meta_recent_posts` shows what is still queued and, under `comment_sweeper`, when the background job last ran.
