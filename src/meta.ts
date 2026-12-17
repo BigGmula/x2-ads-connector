@@ -8,6 +8,9 @@ function token(): string {
   return t;
 }
 
+// Every Meta request gets a time limit, so one stuck connection can't hang the connector
+const fetch = (url: string | URL, init: RequestInit = {}) => globalThis.fetch(url, { signal: AbortSignal.timeout(60_000), ...init });
+
 export function actId(id: string): string {
   const clean = String(id).replace(/^act_/, "").trim();
   return `act_${clean}`;
@@ -94,6 +97,20 @@ export const meta = {
     return j; // { id, post_id }
   },
 
+  // Facebook link post: the whole card is clickable and opens the product page (optionally scheduled)
+  fbLinkPost: (pageId: string, pageToken: string, link: string, message: string, button?: string, scheduleUnix?: number) =>
+    pageCall("POST", `${pageId}/feed`, pageToken, {
+      message, link,
+      call_to_action: button ? JSON.stringify({ type: button, value: { link } }) : undefined,
+      published: scheduleUnix ? "false" : undefined, scheduled_publish_time: scheduleUnix,
+    }),
+
+  // The Page's own comments on a post
+  fbPageComments: async (postId: string, pageId: string, pageToken: string): Promise<string[]> => {
+    const j = await pageCall("GET", `${postId}/comments`, pageToken, { fields: "from{id},message", filter: "toplevel", limit: 100 });
+    return (j.data || []).filter((c: any) => c.from?.id === pageId).map((c: any) => c.message || "");
+  },
+
   // Comment on a published FB post (page token) or IG media (system token)
   fbComment: async (postId: string, pageToken: string, message: string) => {
     const res = await fetch(`${BASE}/${postId}/comments`, { method: "POST", body: new URLSearchParams({ message, access_token: pageToken }) });
@@ -110,14 +127,16 @@ export const meta = {
   },
   // Page's recent posts with whether the Page itself has commented (i.e. the link comment is there)
   fbRecentPosts: async (pageId: string, pageToken: string, limit = 25) => {
-    const fields = "id,message,created_time,permalink_url,is_published,comments.limit(25){from{id},message}";
+    const fields = "id,message,created_time,permalink_url,is_published,comments.limit(50).summary(true){from{id},message},reactions.limit(0).summary(true),shares";
     const res = await fetch(`${BASE}/${pageId}/posts?fields=${encodeURIComponent(fields)}&limit=${limit}&access_token=${encodeURIComponent(pageToken)}`);
     const j: any = await res.json();
     if (!res.ok || j.error) throw new Error(`Facebook posts lookup failed: ${j.error?.message || res.statusText}`);
     return (j.data || []).map((p: any) => {
       const own = (p.comments?.data || []).filter((c: any) => c.from?.id === pageId);
       return { post_id: p.id, created_time: p.created_time, permalink: p.permalink_url, caption: (p.message || "").slice(0, 160),
-        page_comment: own[0]?.message || null, has_link_comment: own.some((c: any) => /https?:\/\//.test(c.message || "")) };
+        page_comment: own[0]?.message || null, has_link_comment: own.some((c: any) => /https?:\/\//.test(c.message || "")),
+        link_comment_count: own.filter((c: any) => /https?:\/\//.test(c.message || "")).length,
+        reactions: p.reactions?.summary?.total_count ?? null, comments: p.comments?.summary?.total_count ?? null, shares: p.shares?.count ?? 0 };
     });
   },
 
@@ -147,7 +166,7 @@ export const meta = {
   // Facebook Page Reels (page token): start an upload session, have Meta fetch the hosted file, then finish
   fbReelStart: (pageId: string, pageToken: string) => pageCall("POST", `${pageId}/video_reels`, pageToken, { upload_phase: "start" }),
   fbReelUpload: async (uploadUrl: string, pageToken: string, fileUrl: string) => {
-    const res = await fetch(uploadUrl, { method: "POST", headers: { Authorization: `OAuth ${pageToken}`, file_url: fileUrl } });
+    const res = await fetch(uploadUrl, { method: "POST", headers: { Authorization: `OAuth ${pageToken}`, file_url: fileUrl }, signal: AbortSignal.timeout(5 * 60_000) });
     const j: any = await res.json().catch(() => ({}));
     if (!res.ok || j.error || j.success === false) throw new Error(`Facebook Reel upload failed: ${j.error?.message || j.debug_info?.message || res.statusText}`);
     return j;
